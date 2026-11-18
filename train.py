@@ -19,8 +19,9 @@ torch.manual_seed(42)
 gamma = 1.0 # 0-1. Lower number (e.g., 0.99) favors present rewards over future
 n_obs = 22
 n_moves = 45
-max_iters = 100000
-batch_size = 1
+max_iters = 10000
+batch_size = 16
+lr = 1e-3
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 class YahtzeeRL(nn.Module):
@@ -42,7 +43,7 @@ class YahtzeeRL(nn.Module):
 if __name__ == "__main__":
     model = YahtzeeRL().to(device)
     env = YahtzeeEnv()
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     sum_scores = 0
 
     # Table to keep track of average return at each point in game (turn, rolls_remaining):
@@ -51,55 +52,57 @@ if __name__ == "__main__":
     baseline_lr = 0.01
 
     for iter in range(max_iters):
-        obs = env.reset()
-        rewards = []
-        log_probs = []
-        keys = [] # Keeps track of (turn, rolls_remaining) pairs we've seen
-        while not env.game.game_over:
-            turn = sum(v is not None for v in env.game.board.values())
-            keys.append((turn, env.game.rolls_remaining))
-            logits = model(obs)
-            # Use a mask to prevent illegal moves:
-            mask = torch.from_numpy(env.valid_actions() == 0).to(logits.device)
-            logits.masked_fill_(mask, float("-inf")) # masks in-place
-            dist = torch.distributions.Categorical(logits=logits)
-            action = dist.sample()
-            log_probs.append(dist.log_prob(action))
-            obs, reward = env.step(action.item())
-            rewards.append(reward)
+        batch_loss = 0
+        batch_keys = []
+        batch_returns = []
+        for _ in range(batch_size):
+            obs = env.reset()
+            rewards = []
+            log_probs = []
+            keys = [] # Keeps track of (turn, rolls_remaining) pairs we've seen
+            while not env.game.game_over:
+                turn = sum(v is not None for v in env.game.board.values())
+                keys.append((turn, env.game.rolls_remaining))
+                logits = model(obs)
+                # Use a mask to prevent illegal moves:
+                mask = torch.from_numpy(env.valid_actions() == 0).to(logits.device)
+                logits.masked_fill_(mask, float("-inf")) # masks in-place
+                dist = torch.distributions.Categorical(logits=logits)
+                action = dist.sample()
+                log_probs.append(dist.log_prob(action))
+                obs, reward = env.step(action.item())
+                rewards.append(reward)
 
-        # Calculate return at each step:
-        returns = []
-        G = 0
-        for r in reversed(rewards):
-            G = r + gamma * G
-            returns.append(G)
-        returns.reverse()
-        returns = torch.tensor(returns, dtype=torch.float32)
-        b = torch.tensor([baseline[k] for k in keys], dtype=torch.float32)
-        advantages = (returns - b).to(device)
+            # Calculate return at each step:
+            returns = []
+            G = 0
+            for r in reversed(rewards):
+                G = r + gamma * G
+                returns.append(G)
+            returns.reverse()
+            returns = torch.tensor(returns, dtype=torch.float32)
+            b = torch.tensor([baseline[k] for k in keys], dtype=torch.float32)
+            advantages = (returns - b).to(device)
 
-        loss = -(advantages * torch.stack(log_probs)).sum()
-    
+            batch_loss += -(advantages * torch.stack(log_probs)).sum()
+            batch_keys.extend(keys)
+            batch_returns.extend(returns.tolist())
+
+            sum_scores += sum(rewards)
+
         optimizer.zero_grad()
-        loss.backward()
+        (batch_loss / batch_size).backward()
         optimizer.step()
 
-        # Update baselines:
-        for k, G in zip(keys, returns):
+        for k, G in zip(batch_keys, batch_returns):
             if not seen[k]:
                 baseline[k] = G
                 seen[k] = True
             else:
                 baseline[k] += baseline_lr * (G - baseline[k])
 
-        sum_scores += sum(rewards)
-
-        # print(len(returns)) ##
-        # break ##
-
         if iter % (max_iters // 20) == 0 and iter != 0:
-            print(f"iter {iter}, avg score {round(sum_scores / (max_iters // 20), 1)}")
+            print(f"iter {iter}, avg score {round(sum_scores / ((max_iters // 20) * batch_size), 1)}")
             sum_scores = 0
 
     torch.save(model.state_dict(), "model.pt")
