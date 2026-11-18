@@ -39,6 +39,7 @@ class GameState:
         self.upper_bonus_threshold = upper_bonus_threshold
         self.upper_bonus_score = upper_bonus_score
         self.upper_bonus_achieved = False
+        self.turn = 0 # number of completed turns
         self._new_turn() # initialize self.dice and self.rolls_remaining
 
     def __repr__(self):
@@ -112,6 +113,7 @@ class GameState:
             raise Exception(f"{cat} already assigned")
         cat_score, yahtzee_bonus = self._compute_score(cat)
         self.board[cat] = cat_score
+        self.turn += 1
         points = cat_score # everything earned this step (category + any bonus)
         if cat in upper_val_map:
             # Do not include extra Yahtzee in upper total:

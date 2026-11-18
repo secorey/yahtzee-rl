@@ -61,8 +61,7 @@ if __name__ == "__main__":
             log_probs = []
             keys = [] # Keeps track of (turn, rolls_remaining) pairs we've seen
             while not env.game.game_over:
-                turn = sum(v is not None for v in env.game.board.values())
-                keys.append((turn, env.game.rolls_remaining))
+                keys.append((env.game.turn, env.game.rolls_remaining))
                 logits = model(obs)
                 # Use a mask to prevent illegal moves:
                 mask = torch.from_numpy(env.valid_actions() == 0).to(logits.device)
@@ -105,4 +104,4 @@ if __name__ == "__main__":
             print(f"iter {iter}, avg score {round(sum_scores / ((max_iters // 20) * batch_size), 1)}")
             sum_scores = 0
 
-    torch.save(model.state_dict(), "model.pt")
+    # torch.save(model.state_dict(), "model.pt")
