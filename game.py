@@ -61,14 +61,14 @@ class GameState:
         if self.rolls_remaining == 0:
             raise Exception("No rolls remaining")
         k = n_dice - len(held)
-        self.dice = tuple(random.choices(range(1, 7), k=k)) + held
+        self.dice = tuple(sorted(tuple(random.choices(range(1, 7), k=k)) + held))
         self.rolls_remaining -= 1
         return self.dice
 
     def _new_turn(self):
         if None not in self.board.values():
             raise GameCompleteError("Game board is complete")
-        self.dice =tuple(random.choices(range(1, 7), k=n_dice))
+        self.dice =tuple(sorted(random.choices(range(1, 7), k=n_dice)))
         self.rolls_remaining = rolls_per_turn
 
     def _compute_score(self, cat):
