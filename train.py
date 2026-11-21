@@ -18,10 +18,11 @@ from game import rolls_per_turn
 
 torch.manual_seed(42)
 
-gamma = 1.0 # 0-1. Lower number (e.g., 0.99) favors present rewards over future
+gamma = 0.99 # 0-1. Lower number (e.g., 0.99) favors present rewards over future
+beta = 0.5 # entropy bonus weight (higher = more exploration)
 n_obs = 22
 n_moves = 45
-max_iters = 100000
+max_iters = 50000
 batch_size = 16
 lr = 2e-3
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -49,6 +50,7 @@ def main():
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     envs = [YahtzeeEnv() for _ in range(batch_size)]
     sum_scores = 0
+    sum_entropy = 0
 
     # Table to keep track of average return at each point in game (turn, rolls_remaining):
     baseline = torch.zeros((13, rolls_per_turn + 1))
@@ -105,8 +107,14 @@ def main():
         # Learn:
         logits = model(obs_t)
         logits = logits.masked_fill(mask_t, float("-inf"))
-        log_probs = Categorical(logits=logits).log_prob(actions_t)
-        loss = -(advantages_t * log_probs).sum() / batch_size
+        dist = Categorical(logits=logits)
+        log_probs = dist.log_prob(actions_t)
+        pg_loss = -(advantages_t * log_probs).sum() / batch_size
+        entropy = dist.entropy()
+        sum_entropy += entropy.mean().item()
+        ent_loss = -beta * entropy.sum() / batch_size
+        loss = pg_loss + ent_loss
+        
 
         optimizer.zero_grad()
         loss.backward()
@@ -122,7 +130,9 @@ def main():
                     baseline[k] += baseline_lr * (G - baseline[k])
 
         if iter % (max_iters // 20) == 0 and iter != 0:
-            print(f"iter {iter}, avg score {round(sum_scores / ((max_iters // 20) * batch_size), 1)}")
+            n = max_iters // 20
+            print(f"iter {iter}, avg score {round(sum_scores / (n * batch_size), 1)}, entropy {sum_entropy / n:.3f}")
+            sum_entropy = 0
             sum_scores = 0
 
     torch.save(model.state_dict(), "model.pt")

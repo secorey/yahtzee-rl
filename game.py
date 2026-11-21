@@ -7,8 +7,8 @@ import random
 
 import numpy as np
 
-random.seed(42)
-np.random.seed(42)
+# random.seed(42)
+# np.random.seed(42)
 
 n_dice = 5
 board = ["ones", "twos", "threes", "fours", "fives", "sixes", "toak", "foak",
