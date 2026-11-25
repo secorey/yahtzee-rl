@@ -5,7 +5,6 @@ TODO:
 - Think about what it could mean to include the potential scores as part of the observation
 - Try actor-critic and PPO
 - Anneal beta so that entropy is rewarded/penalized differently as the training progresses
-- Scale/normalize advantages
 - Vectorize whole environment
 """
 
@@ -23,11 +22,11 @@ from game import rolls_per_turn
 
 torch.manual_seed(42)
 
-gamma = 0.99 # 0-1. Lower number (e.g., 0.99) favors present rewards over future
-beta = 0.05 # entropy bonus weight (higher = more exploration). 
+gamma = 1.0 # 0-1. Lower number (e.g., 0.99) favors present rewards over future
+beta = 0.03 # entropy bonus weight (higher = more exploration). 
 n_obs = 22
 n_moves = 45
-max_iters = 10000
+max_iters = 100
 n_logs = max_iters // 20
 batch_size = 128
 lr = 3e-3
@@ -42,14 +41,18 @@ class YahtzeeRL(nn.Module):
             nn.Linear(n_obs, hidden), # change input shape?
             nn.ReLU(),
             nn.Linear(hidden, hidden),
-            nn.ReLU(),
-            nn.Linear(hidden, n_moves)
+            nn.ReLU()
         )
+        self.policy_head = nn.Linear(hidden, n_moves) # Actor
+        self.value_head = nn.Linear(hidden, 1) # Critic
 
 
     def forward(self, obs):
         x = torch.as_tensor(obs, dtype=torch.float32, device=next(self.parameters()).device)
-        return self.net(x)
+        h = self.net(x) # Hidden layers
+        logits = self.policy_head(h)
+        value = self.value_head(h).squeeze(-1)
+        return logits, value
 
 
 @torch.no_grad()
@@ -61,7 +64,7 @@ def evaluate_greedy(model, n_games=256):
         active = [i for i, env in enumerate(envs) if not env.game.game_over]
         if not active:
             break
-        logits = model(obs[active])
+        logits = model(obs[active])[0]
         mask = torch.from_numpy(np.stack([envs[i].valid_actions() == 0 for i in active])).to(device)
         logits.masked_fill_(mask, float("-inf"))
         actions = logits.argmax(dim=-1)
@@ -93,7 +96,36 @@ def save_model(state_dict, eval_score, notes=""):
     }
     with open(index_path, "w") as f:
         json.dump(index, f, indent=2)
-    print(f"saved {filename} (greedy eval{eval_score:.1f})")
+    print(f"saved {filename}")
+
+
+def play_game_batch(envs, model):
+    obs = np.stack([env.reset() for env in envs]) # (batch_size, n_obs)
+
+    batch_rewards = [[] for _ in range(batch_size)]
+    obs_hist = [[] for _ in range(batch_size)]
+    action_hist = [[] for _ in range(batch_size)]
+    mask_hist = [[] for _ in range(batch_size)]
+    batch_keys = [[] for _ in range(batch_size)]
+    while True:
+        active = [i for i, env in enumerate(envs) if not env.game.game_over]
+        if not active:
+            break
+        for i in active:
+            batch_keys[i].append((envs[i].game.turn, envs[i].game.rolls_remaining))
+        with torch.no_grad():
+            logits = model(obs[active])[0]
+            mask = torch.from_numpy(np.stack([envs[i].valid_actions() == 0 for i in active])).to(device) # (n_active_games, n_moves)
+            logits.masked_fill_(mask, float("-inf"))
+            actions = Categorical(logits=logits).sample()
+        for j, i in enumerate(active):
+            obs_hist[i].append(obs[i].copy())
+            action_hist[i].append(actions[j].item())
+            mask_hist[i].append(mask[j])
+            o, r = envs[i].step(actions[j].item())
+            obs[i] = o
+            batch_rewards[i].append(r)
+    return batch_rewards, batch_keys, obs_hist, action_hist, mask_hist
 
 
 def main():
@@ -110,33 +142,8 @@ def main():
     seen = torch.zeros_like(baseline, dtype=bool)
 
     for iter in range(1, max_iters+1):
-        obs = np.stack([env.reset() for env in envs]) # (batch_size, n_obs)
-
-        batch_rewards = [[] for _ in range(batch_size)]
-        obs_hist = [[] for _ in range(batch_size)]
-        action_hist = [[] for _ in range(batch_size)]
-        mask_hist = [[] for _ in range(batch_size)]
-        batch_keys = [[] for _ in range(batch_size)]
-        while True:
-            active = [i for i, env in enumerate(envs) if not env.game.game_over]
-            if not active:
-                break
-            for i in active:
-                batch_keys[i].append((envs[i].game.turn, envs[i].game.rolls_remaining))
-            with torch.no_grad():
-                logits = model(obs[active])
-                mask = torch.from_numpy(np.stack([envs[i].valid_actions() == 0 for i in active])).to(device) # (n_active_games, n_moves)
-                logits.masked_fill_(mask, float("-inf"))
-                actions = Categorical(logits=logits).sample()
-            for j, i in enumerate(active):
-                obs_hist[i].append(obs[i].copy())
-                action_hist[i].append(actions[j].item())
-                mask_hist[i].append(mask[j])
-                o, r = envs[i].step(actions[j].item())
-                obs[i] = o
-                batch_rewards[i].append(r)
-                sum_scores += r
-
+        # Play batch of games:
+        batch_rewards, batch_keys, obs_hist, action_hist, mask_hist = play_game_batch(envs, model)
         # Compute returns:
         batch_returns = [[] for _ in range(batch_size)]
         batch_advantages = [[] for _ in range(batch_size)]
@@ -145,6 +152,7 @@ def main():
             for r in reversed(rewards):
                 G = r + gamma * G
                 batch_returns[i].append(G)
+                sum_scores += r
             batch_returns[i].reverse()
             batch_returns[i] = torch.tensor(batch_returns[i], dtype=torch.float32)
             b = torch.tensor([baseline[k] for k in batch_keys[i]], dtype=torch.float32)
@@ -159,7 +167,7 @@ def main():
         advantages_t = (advantages_t - advantages_t.mean()) / (advantages_t.std() + 1e-8)
 
         # Learn:
-        logits = model(obs_t)
+        logits = model(obs_t)[0]
         logits = logits.masked_fill(mask_t, float("-inf"))
         dist = Categorical(logits=logits)
         log_probs = dist.log_prob(actions_t)

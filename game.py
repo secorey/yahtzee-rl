@@ -1,5 +1,6 @@
 """
-
+TODO:
+- Define ground truth for rules (i.e., the source of where we get the rules from)
 """
 
 from collections import Counter
