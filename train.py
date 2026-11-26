@@ -24,12 +24,14 @@ torch.manual_seed(42)
 
 gamma = 1.0 # 0-1. Lower number (e.g., 0.99) favors present rewards over future
 beta = 0.03 # entropy bonus weight (higher = more exploration). 
-n_obs = 22
-n_moves = 45
-max_iters = 100
+obs_dim = 22
+moves_dim = 45
+max_iters = 20000
 n_logs = max_iters // 20
 batch_size = 128
 lr = 3e-3
+reward_scaling_factor = 50
+max_actions = 13 * (rolls_per_turn + 1)
 MODELS_DIR = "models"
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -38,12 +40,12 @@ class YahtzeeRL(nn.Module):
     def __init__(self, hidden=128):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(n_obs, hidden), # change input shape?
+            nn.Linear(obs_dim, hidden), # change input shape?
             nn.ReLU(),
             nn.Linear(hidden, hidden),
             nn.ReLU()
         )
-        self.policy_head = nn.Linear(hidden, n_moves) # Actor
+        self.policy_head = nn.Linear(hidden, moves_dim) # Actor
         self.value_head = nn.Linear(hidden, 1) # Critic
 
 
@@ -64,7 +66,7 @@ def evaluate_greedy(model, n_games=256):
         active = [i for i, env in enumerate(envs) if not env.game.game_over]
         if not active:
             break
-        logits = model(obs[active])[0]
+        logits, _ = model(obs[active])
         mask = torch.from_numpy(np.stack([envs[i].valid_actions() == 0 for i in active])).to(device)
         logits.masked_fill_(mask, float("-inf"))
         actions = logits.argmax(dim=-1)
@@ -100,39 +102,42 @@ def save_model(state_dict, eval_score, notes=""):
 
 
 def play_game_batch(envs, model):
-    obs = np.stack([env.reset() for env in envs]) # (batch_size, n_obs)
+    obs = np.stack([env.reset() for env in envs]) # (batch_size, obs_dim)
 
-    batch_rewards = [[] for _ in range(batch_size)]
-    obs_hist = [[] for _ in range(batch_size)]
-    action_hist = [[] for _ in range(batch_size)]
-    mask_hist = [[] for _ in range(batch_size)]
-    batch_keys = [[] for _ in range(batch_size)]
+    obs_buf = np.zeros((batch_size, max_actions, obs_dim), np.float32)
+    action_buf = np.zeros((batch_size, max_actions), np.int32)
+    mask_buf = np.zeros((batch_size, max_actions, moves_dim), np.bool_)
+    reward_buf = np.zeros((batch_size, max_actions), np.float32)
+    lengths = np.zeros(batch_size, np.uint8) # record the length of each game
+
     while True:
         active = [i for i, env in enumerate(envs) if not env.game.game_over]
         if not active:
             break
-        for i in active:
-            batch_keys[i].append((envs[i].game.turn, envs[i].game.rolls_remaining))
         with torch.no_grad():
-            logits = model(obs[active])[0]
-            mask = torch.from_numpy(np.stack([envs[i].valid_actions() == 0 for i in active])).to(device) # (n_active_games, n_moves)
+            logits, _ = model(obs[active])
+            mask = torch.from_numpy(np.stack([envs[i].valid_actions() == 0 for i in active])).to(device) # (n_active_games, moves_dim)
             logits.masked_fill_(mask, float("-inf"))
             actions = Categorical(logits=logits).sample()
+        actions_np = actions.cpu().numpy()
+        mask_np = mask.cpu().numpy()
         for j, i in enumerate(active):
-            obs_hist[i].append(obs[i].copy())
-            action_hist[i].append(actions[j].item())
-            mask_hist[i].append(mask[j])
+            t = lengths[i] # current turn of the game (0 = first turn)
+            obs_buf[i, t] = obs[i]
+            action_buf[i, t] = actions_np[j]
+            mask_buf[i, t] = mask_np[j]
             o, r = envs[i].step(actions[j].item())
             obs[i] = o
-            batch_rewards[i].append(r)
-    return batch_rewards, batch_keys, obs_hist, action_hist, mask_hist
+            reward_buf[i, t] = r
+            lengths[i] += 1
+
+    return reward_buf, obs_buf, action_buf, mask_buf, lengths
 
 
 def main():
     model = YahtzeeRL().to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     envs = [YahtzeeEnv() for _ in range(batch_size)]
-    sum_scores = 0
     sum_entropy = 0
     last_eval = None
 
@@ -143,59 +148,49 @@ def main():
 
     for iter in range(1, max_iters+1):
         # Play batch of games:
-        batch_rewards, batch_keys, obs_hist, action_hist, mask_hist = play_game_batch(envs, model)
-        # Compute returns:
-        batch_returns = [[] for _ in range(batch_size)]
-        batch_advantages = [[] for _ in range(batch_size)]
-        for i, rewards in enumerate(batch_rewards):
-            G = 0
-            for r in reversed(rewards):
-                G = r + gamma * G
-                batch_returns[i].append(G)
-                sum_scores += r
-            batch_returns[i].reverse()
-            batch_returns[i] = torch.tensor(batch_returns[i], dtype=torch.float32)
-            b = torch.tensor([baseline[k] for k in batch_keys[i]], dtype=torch.float32)
-            batch_advantages[i] = (batch_returns[i] - b).to(device)
-
-        # Convert everything into one long series:
-        obs_t = torch.from_numpy(np.stack([o for game in obs_hist for o in game])).to(device) # (n_total_steps, n_obs)
-        actions_t = torch.tensor([a for game in action_hist for a in game], device=device) # (n_total_steps, ) - total steps across all games
-        mask_t = torch.stack([m for game in mask_hist for m in game])
-        advantages_t = torch.cat(batch_advantages)
-        # z-score scaling:
-        advantages_t = (advantages_t - advantages_t.mean()) / (advantages_t.std() + 1e-8)
-
-        # Learn:
-        logits = model(obs_t)[0]
-        logits = logits.masked_fill(mask_t, float("-inf"))
-        dist = Categorical(logits=logits)
-        log_probs = dist.log_prob(actions_t)
-        pg_loss = -(advantages_t * log_probs).sum() / batch_size
-        entropy = dist.entropy()
-        sum_entropy += entropy.mean().item()
-        ent_loss = -beta * entropy.sum() / batch_size # Reward if there's higher entropy
-        loss = pg_loss + ent_loss
+        reward_buf, obs_buf, action_buf, mask_buf, lengths = play_game_batch(envs, model)
         
+        # Mask the invalid actions:
+        valid = np.arange(max_actions)[None, :] < lengths[:, None]
+        obs_t = torch.from_numpy(obs_buf[valid]).to(device) # masks and reshapes reshapes (batch_size, max_actions, obs_dim) -> (n_total_steps, obs_dim)
+        # actions_t = torch.tensor([a for game in action_hist for a in game], device=device) # (n_total_steps, ) - total steps across all games
+        actions_t = torch.from_numpy(action_buf[valid]).long().to(device) # (batch_size, max_actions) -> (n_total_steps, )
+        # mask_t = torch.stack([m for game in mask_hist for m in game])
+        mask_t = torch.from_numpy(mask_buf[valid]).bool().to(device) # (batch_size, max_actions, moves_dim) -> (n_total_steps, moves_dim)
+        rewards_t = torch.from_numpy(reward_buf[valid]).to(device) # (n_total_steps, )
+
+        # Run the network on all states for this batch:
+        logits, values = model(obs_t)
+        logits = logits.masked_fill(mask_t, float("-inf")) # (n_total_steps, moves_dim)
+        dist = Categorical(logits=logits)
+        log_probs = dist.log_prob(actions_t) # (n_total_steps, )
+        # Mark the final step of each game (no next state -> bootstrap value of 0):
+        steps = np.arange(max_actions)[None, :]
+        dones = steps == (lengths.astype(np.int64)[:, None] - 1) # (batch_size, max_actions)
+        not_done_t = torch.from_numpy(~dones[valid]).float().to(device) # (n_total_steps, )
+        # compute TD:
+        with torch.no_grad():
+            next_values = torch.cat([values[1:], values.new_zeros(1)]) # V(s_{t+1}) in the flattened series
+            td_target = (rewards_t / reward_scaling_factor) + gamma * next_values * not_done_t # zero out across game boundaries
+        advantages_t = td_target - values
+        # Compute loss:
+        actor_loss = -(log_probs * advantages_t.detach()).mean()
+        critic_loss = advantages_t.pow(2).mean()
+        entropy = dist.entropy()
+        loss = actor_loss + 0.5 * critic_loss - beta * entropy.mean()
+        sum_entropy += entropy.mean().item()
+
+        # backprop:
         optimizer.zero_grad()
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5) # not sure what this does
         optimizer.step()
-
-        # Update baselines:
-        for keys, returns in zip(batch_keys, batch_returns):
-            for k, G in zip(keys, returns):
-                if not seen[k]:
-                    baseline[k] = G
-                    seen[k] = True
-                else:
-                    baseline[k] += baseline_lr * (G - baseline[k])
 
         if iter % n_logs == 0:
             greedy = evaluate_greedy(model)
             last_eval = greedy
-            print(f"iter {iter}, avg score {round(sum_scores / (n_logs * batch_size), 1)}, greedy {greedy:.1f}, entropy {sum_entropy / n_logs:.3f}")
+            print(f"iter {iter}, avg score {round((rewards_t.sum() /  batch_size).item(), 1)}, greedy {greedy:.1f}, entropy {sum_entropy / n_logs:.3f}")
             sum_entropy = 0 # e^(entropy score) ~= number of moves the model is exploring
-            sum_scores = 0
 
     if last_eval is None:  # no eval ran (very small max_iters)
         last_eval = evaluate_greedy(model)
