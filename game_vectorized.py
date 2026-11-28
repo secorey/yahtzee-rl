@@ -75,6 +75,7 @@ def build_keep_cdf():
 KEEP_CDF = build_keep_cdf()
 VALID_KEEP = (KEEPS[None, :, :] <= ALL_ROLLS[:, None, :]).all(-1) # (252, 462)
 # If VALID_KEEP[i, j] is True, then on roll ALL_ROLES[i] you can keep KEEPS[j]
+N_KEEPS = len(KEEPS) # 462
 
 class GameCompleteError(Exception):
     """Raised when an action requires an unfilled category but the board is full."""
@@ -90,112 +91,148 @@ class VecGameState:
         self.upper_bonus_achieved = np.zeros(n, dtype=bool)
         self.turn = np.zeros(n, dtype=np.uint8) # number of completed turns
         self.roll_index = np.zeros(n, dtype=np.int64) # placeholder so the first keep check has a roll
+        self.waiting = np.full(n, np.False_) # Rows that have scored early and are waiting for others to finish
         self._new_turn() # initialize self.roll_index and self.rolls_remaining
 
-    def roll(self, keep):
+    def roll(self, keep, rows=None):
         """
         - keep is an (n,) array of indices into KEEPS (0-461) 
-        - treat a score decision with rolls remaining as a reroll holding all the dice
+        - rows is an optional (n,) boolean mask
         """
-        if (self.rolls_remaining == 0).any():
+        if rows is None:
+            rows = np.ones(self.n, dtype=bool)
+        if self.rolls_remaining == 0:
             raise Exception("No rolls remaining")
-        valid = VALID_KEEP[self.roll_index, keep] # (n,) one entry per game
+        keep_r = keep[rows]
+        valid = VALID_KEEP[self.roll_index[rows], keep_r] # (n,) one entry per game
         if not valid.all():
-            games = np.flatnonzero(~valid)
+            games = np.flatnonzero(rows)[~valid]
             raise Exception(f"Keep must be a subset of current roll in games {games}")
-        u = np.random.random(self.n)
-        self.roll_index = (KEEP_CDF[keep] <= u[:, None]).sum(1)
-
-        # self.roll_index = int(np.searchsorted(KEEP_CDF[keep], np.random.random(), side="right"))
+        u = np.random.random(keep_r.shape[0])
+        self.roll_index[rows] = (KEEP_CDF[keep_r] <= u[:, None]).sum(1)
         self.rolls_remaining -= 1
         return self.roll_index
 
     def _new_turn(self):
         if self.game_over.any():
             raise GameCompleteError("Game boards are complete")
-        self.rolls_remaining = np.full(self.n, ROLLS_PER_TURN, dtype=np.uint8)
+        self.rolls_remaining = ROLLS_PER_TURN
         self.roll(np.zeros(self.n, dtype=np.uint16)) # Roll and keep nothing
 
-    def _compute_score(self, cat):
-        """ Returns (score, yahtzee_bonus) given the current roll and a category """
-        cat_score = SCORE_TABLE[self.roll_index, cat]
+    def _end_turn(self):
+        """ Called once every game has scored this turn """
+        self.waiting[:] = False
+        # Every game scores exactly once per turn, so they all finish together:
+        self.game_over = self.turn == 13
+        if self.game_over.all():
+            self.rolls_remaining = 0
+        else:
+            self._new_turn()
+
+    def _compute_score(self, cat, rows):
+        """ 
+        Returns (score, yahtzee_bonus) given the current rolls and a categories
+        cat is a (k,) array of categories for the k games selected by `rows`
+        """
+        roll = self.roll_index[rows]
+        cat_score = SCORE_TABLE[roll, cat]
         # Extra Yahtzee bonus: roll is a Yahtzee and the Yahtzee box was already scored as 50
-        yahtzee_bonus = (cat != 11) & (SCORE_TABLE[self.roll_index, 11] == 50) & (self.board[:, 11] == 50)
+        yahtzee_bonus = (cat != 11) & (SCORE_TABLE[roll, 11] == 50) & (self.board[rows, 11] == 50)
         cat_score[yahtzee_bonus] += YAHTZEE_BONUS_SCORE
         return cat_score, yahtzee_bonus
 
-    def score(self, cat):
-        """ cat is an integer (1-13) representing the scoring category index """
-        if self.game_over.any():
+    def score(self, cat, rows=None):
+        """
+        cat is an (n,) array of category indices (0-12)
+        Returns (n,) points earned this step, 0 for games that didn't score
+        """
+        if rows is None:
+            rows = np.ones(self.n, dtype=bool)
+        idx = np.flatnonzero(rows)
+        if self.game_over[idx].any():
             raise GameCompleteError("Game boards are complete")
-        if ((cat < 0) | (cat > 12)).any():
+        if self.waiting[idx].any():
+            raise Exception(f"Games {idx[self.waiting[idx]]} already scored this turn")
+        cat_r = cat[rows]
+        if ((cat_r < 0) | (cat_r > 12)).any():
             raise Exception(f"Invalid scoring category")
-        filled = ~np.isnan(self.board[np.arange(self.n), cat]) # (n,) one entry per game
+        filled = ~np.isnan(self.board[idx, cat_r])
         if filled.any():
-            games = np.flatnonzero(filled)
-            raise Exception(f"Categories {cat[games]} already assigned in games {games}")
-        cat_score, yahtzee_bonus = self._compute_score(cat)
-        self.board[np.arange(self.n), cat] = cat_score
-        self.turn += 1
-        points = cat_score # everything earned this step (category + any bonus)
+            raise Exception(f"Categories {cat_r[filled]} already assigned in games {idx[filled]}")
+        
+        cat_score, yahtzee_bonus = self._compute_score(cat_r, rows)
+        self.board[idx, cat_r] = cat_score
+        self.turn[idx] += 1
         # Do not include extra Yahtzee in upper total:
         upper_score = cat_score - YAHTZEE_BONUS_SCORE * yahtzee_bonus
-        self.upper_total += np.where(cat < 6, upper_score, 0)
+        self.upper_total[idx] += np.where(cat_r < 6, upper_score, 0).astype(np.int16)
         # Award the upper bonus on the step that crosses the threshold:
-        crossed = (self.upper_total >= UPPER_BONUS_THRESHOLD) & ~self.upper_bonus_achieved
-        self.upper_bonus_achieved |= crossed
-        points += UPPER_BONUS_SCORE * crossed
-        # Every game fills one category per step, so they all finish together:
-        self.game_over = self.turn == 13
-        if self.game_over.all():
-            self.rolls_remaining[:] = 0
-        else:
-            self._new_turn()
+        crossed = (self.upper_total[idx] >= UPPER_BONUS_THRESHOLD) & ~self.upper_bonus_achieved[idx]
+        self.upper_bonus_achieved[idx] |= crossed
+
+        points = np.zeros(self.n, dtype=np.int16)
+        points[idx] = cat_score + UPPER_BONUS_SCORE * crossed
+        self.waiting[idx] = True
+
+        if self.waiting.all():
+            self._end_turn()
+
         return points
 
 
-# class VecYahtzeeEnv:
-#     def __init__(self):
-#         self.game = VecGameState()
-#         self.n_actions = 45
+class VecYahtzeeEnv:
+    def __init__(self, n):
+        self.game = VecGameState(n)
+        self.n = n
+        self.n_actions = N_KEEPS + 13 # 462 keeps + 13 scoring categories
 
-#     def reset(self):
-#         self.game = VecGameState()
-#         return self._get_obs()
+    def reset(self):
+        self.game = VecGameState(self.n)
+        return self._get_obs()
 
-#     def _get_obs(self):
-#         # dice = np.bincount(self.game.dice, minlength=7)[1:] / n_dice # represent dice as value counts. Shape 6
-#         dice = ALL_ROLLS[self.game.roll_index] / N_DICE # Get the dice value counts
-#         rolls_remaining = self.game.rolls_remaining / ROLLS_PER_TURN # Shape 1
-#         upper_section_total = min(self.game.upper_total, UPPER_BONUS_THRESHOLD) / UPPER_BONUS_THRESHOLD # Shape 1
-#         filled_categories = np.array([v is not None for v in self.game.board.values()], dtype=float) # Shape 13
-#         yahtzee = 1.0 if self.game.board["yahtzee"] == 50 else 0.0 # Has a yahtzee been scored 50?
-#         return np.hstack([dice, rolls_remaining, upper_section_total, filled_categories, yahtzee]).astype(np.dtype("float32")) # Shape 22
+    def _get_obs(self):
+        dice = ALL_ROLLS[self.game.roll_index] / N_DICE # Get the dice value counts. shape (n, N_DICE)
+        rolls_remaining = np.full(self.game.n, self.game.rolls_remaining / ROLLS_PER_TURN)
+        upper_section_total = np.minimum(self.game.upper_total, UPPER_BONUS_THRESHOLD) / UPPER_BONUS_THRESHOLD # (n,)
+        filled_categories = (~np.isnan(self.game.board)).astype(np.float32) # (n, 13)
+        yahtzee = (self.game.board[:, 11] == 50).astype(np.float32) # Has a yahtzee been scored 50? shape (n,)
+        return np.column_stack([dice, rolls_remaining, upper_section_total, filled_categories, yahtzee]).astype(np.float32) # (n, 22)
 
-#     def valid_actions(self):
-#         """ returns a one-hot encoded array of action integers that are legal """
-#         actions = np.zeros(self.n_actions, dtype=np.float32)
-#         if self.game.rolls_remaining > 0:
-#             actions[:32] = 1.0
-#         for i, val in enumerate(self.game.board.values()):
-#             if val is None:
-#                 actions[i + 32] = 1.0
-#         return actions
+    def valid_actions(self):
+        """
+        Returns an (n, n_actions) mask of legal actions, 1.0 = legal.
+        - Actions 0..N_KEEPS-1 are keeps (indices into KEEPS), legal when the game
+          has rolls remaining and the keep is a subset of the current roll
+        - Actions N_KEEPS.. are scoring categories, legal when the category is unfilled
+        """
+        n_keeps = N_KEEPS
+        actions = np.zeros((self.n, self.n_actions), dtype=np.float32)
+        actions[:, :n_keeps] = VALID_KEEP[self.game.roll_index] & (self.game.rolls_remaining > 0)
+        actions[:, n_keeps:] = np.isnan(self.game.board) # (n, 13)
+        return actions
 
-#     def _execute_action(self, action):
-#         if action <= 31: # Re-roll
-#             held = tuple(self.game.dice[i] for i in range(5) if action & (1 << i))
-#             self.game.roll(held)
-#             return 0
-#         cat = board[action - 32]
-#         return self.game.score(cat)
+    def active(self):
+        """ (n,) bool mask of games that need a decision this step """
+        return ~self.game.waiting & ~self.game.game_over
 
-#     def step(self, action):
-#         """
-#         returns observation (what the agent sees each turn) and reward
+    def _execute_action(self, action):
+        """ action is an (n,) int array """
+        g = self.game
+        act = self.active()
+        is_keep = act & (action < N_KEEPS)
+        is_score = act & (action >= N_KEEPS)
+        reward = np.zeros(self.n, dtype=np.float32)
+        if is_keep.any():
+            g.roll(action, is_keep)
+        if is_score.any():
+            reward += g.score(action - N_KEEPS, is_score)
+        return reward
 
-#         `action` is an integer between 0 and 44 (inclusive), each representing an action
-#         """
-#         reward = self._execute_action(action)
-#         obs = self._get_obs()
-#         return obs, reward
+    def step(self, action):
+        """
+        action: (n,) ints in [0, n_actions); 0..461 are keeps, 462..474 are categories.
+        Entries for inactive games are ignored.
+        Returns obs (n, 22), reward (n,), active (n,) mask for the next step, done (bool)
+        """
+        reward = self._execute_action(action)
+        return self._get_obs(), reward, self.active(), self.game.game_over.all()
