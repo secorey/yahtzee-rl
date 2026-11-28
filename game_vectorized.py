@@ -60,10 +60,10 @@ def build_keep_cdf():
     Builds a (462, 252) array where row k is the CDF over next roll indices
       after keeping KEEPS[k] and rerolling the remaining dice.
     """
-    diff = ALL_ROLLS[None, :, :] - KEEPS[:, None, :]   # (462, 252, 6) dice that must come from the reroll
-    reachable = (diff >= 0).all(-1)                    # (462, 252) roll s contains keep k
+    diff = ALL_ROLLS[None, :, :] - KEEPS[:, None, :] # (462, 252, 6) dice that must come from the reroll
+    reachable = (diff >= 0).all(-1) # (462, 252) roll s contains keep k
     diff = np.clip(diff, 0, None)
-    n_rerolled = diff.sum(-1)                          # (462, 252)
+    n_rerolled = diff.sum(-1) # (462, 252)
     fact = np.array([factorial(i) for i in range(N_DICE + 1)])
     # Multinomial probability of rolling exactly `diff` with n_rerolled dice
     probs = fact[n_rerolled] / fact[diff].prod(-1) / 6.0 ** n_rerolled
