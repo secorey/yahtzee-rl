@@ -76,6 +76,29 @@ KEEP_CDF = build_keep_cdf()
 VALID_KEEP = (KEEPS[None, :, :] <= ALL_ROLLS[:, None, :]).all(-1) # (252, 462)
 # If VALID_KEEP[i, j] is True, then on roll ALL_ROLES[i] you can keep KEEPS[j]
 N_KEEPS = len(KEEPS) # 462
+N_POS = 32 # positional keep masks over the 5 sorted dice (bit i set = keep die i)
+
+
+def build_positional_tables():
+    """
+    Maps the 32 positional keep actions onto KEEPS:
+    - POS_TO_KEEP[r, m] (252, 32): index into KEEPS for applying bitmask m to the sorted dice of roll r
+    - POS_VALID[r, m] (252, 32): True if m is the lowest mask that produces that keep, so each
+      distinct keep is reachable by exactly one legal action
+    """
+    keep_lookup = {tuple(k): j for j, k in enumerate(KEEPS)}
+    pos_to_keep = np.zeros((len(ALL_ROLLS), N_POS), dtype=np.int64)
+    pos_valid = np.zeros((len(ALL_ROLLS), N_POS), dtype=bool)
+    for r, counts in enumerate(ALL_ROLLS):
+        dice = np.repeat(np.arange(6), counts) # sorted face indices, shape (5,)
+        for m in range(N_POS):
+            held = dice[[(m >> i) & 1 == 1 for i in range(N_DICE)]]
+            pos_to_keep[r, m] = keep_lookup[tuple(np.bincount(held, minlength=6))]
+        _, first = np.unique(pos_to_keep[r], return_index=True)
+        pos_valid[r, first] = True
+    return pos_to_keep, pos_valid
+
+POS_TO_KEEP, POS_VALID = build_positional_tables()
 
 class GameCompleteError(Exception):
     """Raised when an action requires an unfilled category but the board is full."""
@@ -184,7 +207,7 @@ class VecYahtzeeEnv:
     def __init__(self, n):
         self.game = VecGameState(n)
         self.n = n
-        self.n_actions = N_KEEPS + 13 # 462 keeps + 13 scoring categories
+        self.n_actions = N_POS + 13 # 32 positional keeps + 13 scoring categories
 
     def reset(self):
         self.game = VecGameState(self.n)
@@ -201,14 +224,14 @@ class VecYahtzeeEnv:
     def valid_actions(self):
         """
         Returns an (n, n_actions) mask of legal actions, 1.0 = legal.
-        - Actions 0..N_KEEPS-1 are keeps (indices into KEEPS), legal when the game
-          has rolls remaining and the keep is a subset of the current roll
-        - Actions N_KEEPS.. are scoring categories, legal when the category is unfilled
+        - Actions 0..N_POS-1 are keeps: bitmasks over the sorted dice (bit i set = keep die i).
+          Legal when the game has rolls remaining and the mask is the first one producing its
+          keep (duplicates like "keep the first 3" vs "keep the second 3" are masked out)
+        - Actions N_POS.. are scoring categories, legal when the category is unfilled
         """
-        n_keeps = N_KEEPS
         actions = np.zeros((self.n, self.n_actions), dtype=np.float32)
-        actions[:, :n_keeps] = VALID_KEEP[self.game.roll_index] & (self.game.rolls_remaining > 0)
-        actions[:, n_keeps:] = np.isnan(self.game.board) # (n, 13)
+        actions[:, :N_POS] = POS_VALID[self.game.roll_index] & (self.game.rolls_remaining > 0)
+        actions[:, N_POS:] = np.isnan(self.game.board) # (n, 13)
         return actions
 
     def active(self):
@@ -219,18 +242,20 @@ class VecYahtzeeEnv:
         """ action is an (n,) int array """
         g = self.game
         act = self.active()
-        is_keep = act & (action < N_KEEPS)
-        is_score = act & (action >= N_KEEPS)
+        is_keep = act & (action < N_POS)
+        is_score = act & (action >= N_POS)
         reward = np.zeros(self.n, dtype=np.float32)
         if is_keep.any():
-            g.roll(action, is_keep)
+            # Clamp non-keep actions so the lookup stays in range; those rows are excluded by is_keep
+            pos = np.where(is_keep, action, 0)
+            g.roll(POS_TO_KEEP[g.roll_index, pos], is_keep)
         if is_score.any():
-            reward += g.score(action - N_KEEPS, is_score)
+            reward += g.score(action - N_POS, is_score)
         return reward
 
     def step(self, action):
         """
-        action: (n,) ints in [0, n_actions); 0..461 are keeps, 462..474 are categories.
+        action: (n,) ints in [0, n_actions); 0..31 are positional keeps, 32..44 are categories.
         Entries for inactive games are ignored.
         Returns obs (n, 22), reward (n,), active (n,) mask for the next step, done (bool)
         """

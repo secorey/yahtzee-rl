@@ -20,14 +20,15 @@ from game_vectorized import VecYahtzeeEnv
 from game_vectorized import ROLLS_PER_TURN
 
 torch.manual_seed(42)
+torch.set_num_threads(2)
 
 gamma = 1.0 # 0-1. Lower number (e.g., 0.99) favors present rewards over future
 beta = 0.025 # entropy bonus weight (higher = more exploration)
 obs_dim = 22
-moves_dim = 475
-max_iters = 2500
+moves_dim = 45
+max_iters = 40000
 n_logs = max_iters // 20
-batch_size = 128
+batch_size = 256
 lr = 3e-3
 reward_scaling_factor = 50
 max_actions = 13 * (ROLLS_PER_TURN)
@@ -100,6 +101,13 @@ def save_model(state_dict, eval_score, notes=""):
     print(f"saved {filename}")
 
 
+def gumbel_max_sample(logits):
+    """
+    Sample one action per row from softmax(logits) via the Gumbel-max trick
+    """
+    return (logits - torch.empty_like(logits).exponential_().log()).argmax(dim=-1)
+
+
 def play_game_batch(env, model):
     obs = env.reset() # (n, obs_dim)
     n = env.n # Should be equivalent to batch size
@@ -124,7 +132,7 @@ def play_game_batch(env, model):
             mask_np[~active, 0] = False
             mask = torch.from_numpy(mask_np).to(device)
             logits.masked_fill_(mask, float("-inf")) # Fill invalid actions with -inf logit
-            actions = Categorical(logits=logits).sample()
+            actions = gumbel_max_sample(logits)
         actions_np = actions.cpu().numpy()
         obs_buf[:, i, :] = obs
         action_buf[:, i] = actions_np
@@ -191,7 +199,7 @@ def main():
     if last_eval is None:  # no eval ran (very small max_iters)
         last_eval = evaluate_greedy(model)
 
-    # save_model(model.state_dict(), last_eval)
+    save_model(model.state_dict(), last_eval)
 
     return
 
