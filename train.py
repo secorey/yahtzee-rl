@@ -7,6 +7,7 @@ TODO:
 - Anneal beta so that entropy is rewarded/penalized differently as the training progresses
 """
 
+import argparse
 import json
 import os
 import uuid
@@ -30,7 +31,7 @@ moves_dim = 45
 max_iters = 5000
 n_logs = max_iters // 20
 batch_size = 256
-lr = 3e-3
+lr = 2e-3
 reward_scaling_factor = 50
 max_actions = 13 * (ROLLS_PER_TURN)
 MODELS_DIR = "models"
@@ -93,6 +94,7 @@ def save_model(state_dict, eval_score, notes=""):
         "batch_size": batch_size,
         "gamma": gamma,
         "beta": beta,
+        "lam": lam,
         "lr": lr,
         "hidden_dim": hidden_dim,
         "notes": notes,
@@ -145,8 +147,22 @@ def play_game_batch(env, model):
     return reward_buf, obs_buf, action_buf, mask_buf, active_buf
 
 
-def main():
-    model = YahtzeeRL().to(device)
+def parse_args():
+    parser = argparse.ArgumentParser(description="Train an actor-critic model to play Yahtzee")
+    parser.add_argument("--max-iters", type=int, default=max_iters, help="number of training iterations")
+    parser.add_argument("--save-model", action=argparse.BooleanOptionalAction, default=True,
+                        help="save the final model to models/ (use --no-save-model to skip)")
+    parser.add_argument("--batch-size", type=int, default=batch_size, help="games played per iteration")
+    parser.add_argument("--lr", type=float, default=lr, help="learning rate")
+    parser.add_argument("--hidden-dim", type=int, default=hidden_dim, help="hidden layer width")
+    parser.add_argument("--gamma", type=float, default=gamma, help="discount factor (0-1)")
+    parser.add_argument("--beta", type=float, default=beta, help="entropy bonus weight")
+    parser.add_argument("--lam", type=float, default=lam, help="lambda for GAE")
+    return parser.parse_args()
+
+
+def main(save=True):
+    model = YahtzeeRL(hidden=hidden_dim).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     env = VecYahtzeeEnv(n=batch_size)
     sum_entropy = 0
@@ -194,9 +210,11 @@ def main():
 
             gae_t = torch.from_numpy(GAE).float().to(device) # (n_total_steps,)
             returns_t = gae_t + values # critic target (lambda-return)
+            # Normalize advantages:
+            adv_t = (gae_t - gae_t.mean()) / (gae_t.std() + 1e-8)
 
         # Compute loss:
-        actor_loss = -(log_probs * gae_t).mean()
+        actor_loss = -(log_probs * adv_t).mean()
         critic_loss = (returns_t - values).pow(2).mean()
         entropy = dist.entropy()
         loss = actor_loss + 0.5 * critic_loss - beta * entropy.mean()
@@ -217,10 +235,23 @@ def main():
     if last_eval is None:  # no eval ran (very small max_iters)
         last_eval = evaluate_greedy(model)
 
-    save_model(model.state_dict(), last_eval)
+    if save:
+        save_model(model.state_dict(), last_eval)
+    else:
+        print(f"final greedy {last_eval:.1f}")
 
     return
 
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    # Override the module-level hyperparameters (read as globals throughout this file)
+    max_iters = args.max_iters
+    batch_size = args.batch_size
+    lr = args.lr
+    hidden_dim = args.hidden_dim
+    gamma = args.gamma
+    beta = args.beta
+    lam = args.lam
+    n_logs = max(1, max_iters // 20)
+    main(save=args.save_model)
