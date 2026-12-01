@@ -24,9 +24,10 @@ torch.set_num_threads(2)
 
 gamma = 1.0 # 0-1. Lower number (e.g., 0.99) favors present rewards over future
 beta = 0.025 # entropy bonus weight (higher = more exploration)
+lam = 0.95 # lambda for GAE
 obs_dim = 22
 moves_dim = 45
-max_iters = 40000
+max_iters = 5000
 n_logs = max_iters // 20
 batch_size = 256
 lr = 3e-3
@@ -59,7 +60,7 @@ class YahtzeeRL(nn.Module):
 
 
 @torch.no_grad()
-def evaluate_greedy(model, n_games=256):
+def evaluate_greedy(model, n_games=512):
     env = VecYahtzeeEnv(n=n_games)
     obs = env.reset() # (n_games, obs_dim)
     active = np.ones(n_games, dtype=np.bool_)
@@ -160,26 +161,43 @@ def main():
         obs_t = torch.from_numpy(obs_buf[valid]).to(device) # masks and reshapes reshapes (batch_size, max_actions, obs_dim) -> (n_total_steps, obs_dim)
         actions_t = torch.from_numpy(action_buf[valid]).long().to(device) # (batch_size, max_actions) -> (n_total_steps, )
         mask_t = torch.from_numpy(mask_buf[valid]).bool().to(device) # (batch_size, max_actions, moves_dim) -> (n_total_steps, moves_dim)
-        rewards_t = torch.from_numpy(reward_buf[valid]).to(device) # (n_total_steps, )
+        rewards_t = torch.from_numpy(reward_buf[valid]).to(device) # (n_total_steps,)
 
         # Run the network on all states for this batch:
         logits, values = model(obs_t)
         logits = logits.masked_fill(mask_t, float("-inf")) # (n_total_steps, moves_dim)
         dist = Categorical(logits=logits)
-        log_probs = dist.log_prob(actions_t) # (n_total_steps, )
+        log_probs = dist.log_prob(actions_t) # (n_total_steps,)
+
         # Mark the final step of each game (no next state -> bootstrap value of 0):
-        last_step = max_actions - 1 - np.argmax(valid[:, ::-1], axis=1) # index of each game's last active step
+        last_step = max_actions - 1 - np.argmax(valid[:, ::-1], axis=1) # index of each game's last active step. (batch_size,)
         dones = np.zeros_like(valid)
-        dones[np.arange(batch_size), last_step] = True # (batch_size, max_actions)
-        not_done_t = torch.from_numpy(~dones[valid]).float().to(device) # (n_total_steps, )
-        # compute TD:
+        dones[np.arange(batch_size), last_step] = True # (batch_size, max_actions). True represents the index at which the last step was made
+        not_done_t = torch.from_numpy(~dones[valid]).float().to(device) # (n_total_steps,)
+
         with torch.no_grad():
+            # compute TD:
             next_values = torch.cat([values[1:], values.new_zeros(1)]) # V(s_{t+1}) in the flattened series
             td_target = (rewards_t / reward_scaling_factor) + gamma * next_values * not_done_t # zero out across game boundaries
-        advantages_t = td_target - values
+            td_error_t = td_target - values # TD error
+
+            # compute GAE:
+            # Compute (γλ) ** i
+            positions = np.arange(0, not_done_t.size()[0])
+            last_zero = np.maximum.accumulate(np.where(not_done_t.cpu() == 0, positions, 0))
+            exp = (gamma * lam) ** (positions - np.r_[0, last_zero][:-1])
+            # GAE[t] = TD_error[t] + (gamma*lam) * TD_error[t+1] + (gamma*lam)**2 * TD_error[t+2] + ...
+            next_zero = np.minimum.accumulate(np.where(not_done_t.cpu() == 0, positions, positions[-1])[::-1])[::-1] # index of each game's last step
+            rev_cumulative = np.cumsum(np.flip(td_error_t.detach().cpu().numpy() * exp))
+            prefix = np.concatenate((np.zeros(1, dtype=rev_cumulative.dtype), rev_cumulative))
+            GAE = (np.flip(rev_cumulative) - prefix[positions[-1] - next_zero]) / exp
+
+            gae_t = torch.from_numpy(GAE).float().to(device) # (n_total_steps,)
+            returns_t = gae_t + values # critic target (lambda-return)
+
         # Compute loss:
-        actor_loss = -(log_probs * advantages_t.detach()).mean()
-        critic_loss = advantages_t.pow(2).mean()
+        actor_loss = -(log_probs * gae_t).mean()
+        critic_loss = (returns_t - values).pow(2).mean()
         entropy = dist.entropy()
         loss = actor_loss + 0.5 * critic_loss - beta * entropy.mean()
         sum_entropy += entropy.mean().item()
