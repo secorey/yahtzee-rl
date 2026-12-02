@@ -7,7 +7,7 @@ import numpy as np
 N_DICE = 5
 UPPER_BONUS_THRESHOLD = 63
 UPPER_BONUS_SCORE = 35
-YAHTZEE_BONUS_SCORE = 50
+YAHTZEE_BONUS_SCORE = 100
 ROLLS_PER_TURN = 3
 
 ALL_ROLLS = np.array(
@@ -100,6 +100,14 @@ def build_positional_tables():
 
 POS_TO_KEEP, POS_VALID = build_positional_tables()
 
+IS_YAHTZEE = SCORE_TABLE[:, 11] == 50 # (252,) True if the roll is five of a kind
+YAHTZEE_FACE = ALL_ROLLS.argmax(axis=1) # (252,) face index (0-5) of the most common die
+UPPER = np.arange(13) < 6 # (13,) Upper section categories
+LOWER = ~UPPER # (13,) Lower section categories
+# Fixed-score lower categories that a Joker fills at full value (3/4 of a kind and Chance
+# already score the dice total for any Yahtzee)
+JOKER_FIXED_SCORES = {8: 25, 9: 30, 10: 40}
+
 class GameCompleteError(Exception):
     """Raised when an action requires an unfilled category but the board is full."""
 
@@ -152,15 +160,50 @@ class VecGameState:
         else:
             self._new_turn()
 
+    def _joker(self, rows):
+        """
+        (k,) bool: Joker rules are in effect for the games selected by `rows`, i.e. the current
+        roll is a Yahtzee and the Yahtzee box has already been filled (with 50 or 0)
+        """
+        return IS_YAHTZEE[self.roll_index[rows]] & ~np.isnan(self.board[rows, 11])
+
+    def legal_categories(self, rows=None):
+        """
+        (k, 13) bool mask of categories the games selected by `rows` may score in.
+        Normally any open category. Under Joker rules:
+          1. the matching Upper box if it is open, otherwise
+          2. any open Lower box, otherwise
+          3. any open Upper box (scored as zero)
+        """
+        if rows is None:
+            rows = np.ones(self.n, dtype=bool)
+        open_ = np.isnan(self.board[rows]) # (k, 13)
+        joker = self._joker(rows)
+        if not joker.any():
+            return open_
+        k = np.arange(open_.shape[0])
+        face = YAHTZEE_FACE[self.roll_index[rows]]
+        upper_open = open_[k, face] # (k,)
+        lower_open = (open_ & LOWER).any(1) # (k,)
+        joker_mask = np.where(
+            upper_open[:, None], np.arange(13) == face[:, None], # 1. matching Upper box
+            np.where(lower_open[:, None], open_ & LOWER,           # 2. any open Lower box
+                     open_ & UPPER))                               # 3. zero in an open Upper box
+        return np.where(joker[:, None], joker_mask, open_)
+
     def _compute_score(self, cat, rows):
-        """ 
+        """
         Returns (score, yahtzee_bonus) given the current rolls and a categories
         cat is a (k,) array of categories for the k games selected by `rows`
         """
         roll = self.roll_index[rows]
         cat_score = SCORE_TABLE[roll, cat]
+        # Joker rules: a Yahtzee fills Full House / Small Straight / Large Straight at full value
+        joker = self._joker(rows)
+        for c, value in JOKER_FIXED_SCORES.items():
+            cat_score[joker & (cat == c)] = value
         # Extra Yahtzee bonus: roll is a Yahtzee and the Yahtzee box was already scored as 50
-        yahtzee_bonus = (cat != 11) & (SCORE_TABLE[roll, 11] == 50) & (self.board[rows, 11] == 50)
+        yahtzee_bonus = (cat != 11) & IS_YAHTZEE[roll] & (self.board[rows, 11] == 50)
         cat_score[yahtzee_bonus] += YAHTZEE_BONUS_SCORE
         return cat_score, yahtzee_bonus
 
@@ -182,7 +225,10 @@ class VecGameState:
         filled = ~np.isnan(self.board[idx, cat_r])
         if filled.any():
             raise Exception(f"Categories {cat_r[filled]} already assigned in games {idx[filled]}")
-        
+        illegal = ~self.legal_categories(rows)[np.arange(len(idx)), cat_r]
+        if illegal.any():
+            raise Exception(f"Joker rules forbid categories {cat_r[illegal]} in games {idx[illegal]}")
+
         cat_score, yahtzee_bonus = self._compute_score(cat_r, rows)
         self.board[idx, cat_r] = cat_score
         self.turn[idx] += 1
@@ -227,11 +273,12 @@ class VecYahtzeeEnv:
         - Actions 0..N_POS-1 are keeps: bitmasks over the sorted dice (bit i set = keep die i).
           Legal when the game has rolls remaining and the mask is the first one producing its
           keep (duplicates like "keep the first 3" vs "keep the second 3" are masked out)
-        - Actions N_POS.. are scoring categories, legal when the category is unfilled
+        - Actions N_POS.. are scoring categories, legal when the category is unfilled and
+          allowed by the Joker rules
         """
         actions = np.zeros((self.n, self.n_actions), dtype=np.float32)
         actions[:, :N_POS] = POS_VALID[self.game.roll_index] & (self.game.rolls_remaining > 0)
-        actions[:, N_POS:] = np.isnan(self.game.board) # (n, 13)
+        actions[:, N_POS:] = self.game.legal_categories() # (n, 13)
         return actions
 
     def active(self):
