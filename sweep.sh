@@ -1,7 +1,7 @@
 #!/bin/bash
 
 #SBATCH -N 1
-#SBATCH -n 6
+#SBATCH -n 4
 #SBATCH --mem-per-cpu=2G
 #SBATCH -p mit_normal_gpu
 #SBATCH --account=mit_amf_advanced_gpu
@@ -48,7 +48,7 @@ for (( c = start; c < end; c++ )); do
     name="lr${run_lr}_beta${run_beta}_bs${run_bs}"
     echo "combo ${c}: ${name} (${max_iters} iters)"
 
-    python train.py \
+    python -u train.py \
         --max-iters "$max_iters" \
         --lr "$run_lr" \
         --beta "$run_beta" \
