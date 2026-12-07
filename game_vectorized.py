@@ -1,10 +1,5 @@
 """ Vectorized yahtzee environment for RL """
 
-"""
-TODO:
-- Set a random seed argument
-"""
-
 import itertools
 from math import factorial
 import numpy as np
@@ -118,9 +113,13 @@ class GameCompleteError(Exception):
 
 
 class VecGameState:
-    def __init__(self, n):
-        """ n = number of games in the batch """
+    def __init__(self, n, rng=None):
+        """
+        - n = number of games in the batch
+        - rng is an optional np.random.Generator used for dice rolls (a fresh unseeded one if None)
+        """
         self.n = n
+        self.rng = rng if rng is not None else np.random.default_rng()
         self.board = np.full((n, 13), np.nan)
         self.game_over = np.zeros(n, dtype=bool)
         self.upper_total = np.zeros(n, dtype=np.int16)
@@ -144,7 +143,7 @@ class VecGameState:
         if not valid.all():
             games = np.flatnonzero(rows)[~valid]
             raise Exception(f"Keep must be a subset of current roll in games {games}")
-        u = np.random.random(keep_r.shape[0])
+        u = self.rng.random(keep_r.shape[0])
         self.roll_index[rows] = (KEEP_CDF[keep_r] <= u[:, None]).sum(1)
         self.rolls_remaining -= 1
         return self.roll_index
@@ -255,13 +254,15 @@ class VecGameState:
 
 
 class VecYahtzeeEnv:
-    def __init__(self, n):
-        self.game = VecGameState(n)
+    def __init__(self, n, seed=None):
+        """ seed makes the dice rolls reproducible; None gives a different sequence each run """
+        self.rng = np.random.default_rng(seed)
+        self.game = VecGameState(n, self.rng)
         self.n = n
         self.n_actions = N_POS + 13 # 32 positional keeps + 13 scoring categories
 
     def reset(self):
-        self.game = VecGameState(self.n)
+        self.game = VecGameState(self.n, self.rng) # reuse the rng so later games continue the same stream
         return self._get_obs()
 
     def _get_obs(self):

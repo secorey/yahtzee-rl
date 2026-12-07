@@ -21,7 +21,6 @@ from torch.distributions import Categorical
 from game_vectorized import VecYahtzeeEnv
 from game_vectorized import ROLLS_PER_TURN
 
-torch.manual_seed(42)
 torch.set_num_threads(1)
 
 gamma = 1.0 # 0-1. Lower number (e.g., 0.99) favors present rewards over future
@@ -34,6 +33,7 @@ n_minibatches = 8 # minibatches per pass
 obs_dim = 22
 moves_dim = 45
 max_iters = 5000
+seed = 42 # seeds torch and the training/eval environments
 n_logs = max_iters // 20
 batch_size = 256
 lr = 2e-3
@@ -67,7 +67,9 @@ class YahtzeeRL(nn.Module):
 
 @torch.no_grad()
 def evaluate_greedy(model, n_games=512):
-    env = VecYahtzeeEnv(n=n_games)
+    # Separate seed from training so eval doesn't replay the training dice. Every eval plays the same games,
+    # so changes in the greedy score across iterations come from the model rather than dice luck
+    env = VecYahtzeeEnv(n=n_games, seed=seed + 1)
     obs = env.reset() # (n_games, obs_dim)
     active = np.ones(n_games, dtype=np.bool_)
     over = False
@@ -106,6 +108,7 @@ def save_model(state_dict, eval_score, avg_score, train_time, notes=""):
         "n_minibatches": n_minibatches,
         "lr": lr,
         "hidden_dim": hidden_dim,
+        "seed": seed,
         "greedy_score": round(float(eval_score), 2),
         "avg_score": round(float(avg_score), 2),
         "train_time_sec": round(train_time, 1),
@@ -219,13 +222,15 @@ def parse_args():
     parser.add_argument("--clip-eps", type=float, default=clip_eps, help="PPO clip range")
     parser.add_argument("--ppo-epochs", type=int, default=ppo_epochs, help="PPO epochs per rollout")
     parser.add_argument("--n-minibatches", type=int, default=n_minibatches, help="PPO minibatches per epoch")
+    parser.add_argument("--seed", type=int, default=seed, help="random seed for torch and the game environments")
     return parser.parse_args()
 
 
 def main(save=True):
+    torch.manual_seed(seed)
     model = YahtzeeRL(hidden=hidden_dim).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    env = VecYahtzeeEnv(n=batch_size)
+    env = VecYahtzeeEnv(n=batch_size, seed=seed)
     sum_entropy = 0
     sum_kl = 0
     sum_clipfrac = 0
@@ -324,5 +329,6 @@ if __name__ == "__main__":
     clip_eps = args.clip_eps
     ppo_epochs = args.ppo_epochs
     n_minibatches = args.n_minibatches
+    seed = args.seed
     n_logs = max(1, max_iters // 20)
     main(save=args.save_model)
