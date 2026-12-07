@@ -1,5 +1,10 @@
 """ Vectorized yahtzee environment for RL """
 
+"""
+TODO:
+- Set a random seed argument
+"""
+
 import itertools
 from math import factorial
 import numpy as np

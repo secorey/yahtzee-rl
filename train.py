@@ -3,11 +3,14 @@
 """
 TODO:
 - Think about what it could mean to include the potential scores as part of the observation
+- Make the last greedy eval run on a larger batch
+    - Log the median
 """
 
 import argparse
 import json
 import os
+import time
 import uuid
 
 import numpy as np
@@ -37,8 +40,7 @@ lr = 2e-3
 reward_scaling_factor = 50
 max_actions = 13 * (ROLLS_PER_TURN)
 MODELS_DIR = "models"
-device = "cuda" if torch.cuda.is_available() else "cpu"
-device = "mps" if torch.mps.is_available() else "cpu"
+device = "cuda" if torch.cuda.is_available() else ("mps" if torch.mps.is_available() else "cpu")
 hidden_dim = 256
 
 class YahtzeeRL(nn.Module):
@@ -81,7 +83,7 @@ def evaluate_greedy(model, n_games=512):
     return total / n_games
 
 
-def save_model(state_dict, eval_score, notes=""):
+def save_model(state_dict, eval_score, avg_score, train_time, notes=""):
     """Save weights to models/model_{score}_{random}.pt and record hyperparameters in models/hyperparameters.json"""
     os.makedirs(MODELS_DIR, exist_ok=True)
     filename = f"model_{eval_score:.0f}_{uuid.uuid4().hex[:8]}.pt"
@@ -104,6 +106,9 @@ def save_model(state_dict, eval_score, notes=""):
         "n_minibatches": n_minibatches,
         "lr": lr,
         "hidden_dim": hidden_dim,
+        "greedy_score": round(float(eval_score), 2),
+        "avg_score": round(float(avg_score), 2),
+        "train_time_sec": round(train_time, 1),
         "notes": notes,
     }
     with open(index_path, "w") as f:
@@ -225,6 +230,7 @@ def main(save=True):
     sum_kl = 0
     sum_clipfrac = 0
     last_eval = None
+    start_time = time.perf_counter()
 
     for i in range(1, max_iters+1):
         # Play batch of games:
@@ -290,13 +296,16 @@ def main(save=True):
             sum_kl = 0
             sum_clipfrac = 0
 
-    if last_eval is None:  # no eval ran (very small max_iters)
-        last_eval = evaluate_greedy(model)
+    # Calculate final greedy score on larger run:
+    final_greedy = evaluate_greedy(model, n_games=10000)
+
+    last_avg = (rewards_t.sum() / batch_size).item() # avg (sampled, non-greedy) score of the final rollout
+    train_time = time.perf_counter() - start_time
 
     if save:
-        save_model(model.state_dict(), last_eval)
+        save_model(model.state_dict(), final_greedy, last_avg, train_time)
     else:
-        print(f"final greedy {last_eval:.1f}")
+        print(f"final greedy {final_greedy:.1f}")
 
     return
 
