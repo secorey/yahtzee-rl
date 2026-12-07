@@ -10,19 +10,20 @@
 #SBATCH --array=0-4
 #SBATCH -o logs/sweep_%A_%a.out
 
-# Stage 1
-total_games=2560000 # fixed game budget per run: max_iters = total_games / batch_size (256 -> 10000 iters)
+# Stage 2
+# lam=(0.9 0.95 0.98)
+# hidden_dim=(256 512)
+# ppo_epochs=(4 8)
+# beta_end=(0 0.01)
+
+module load miniforge
+
+# Stage 1 sweep:
+total_games=2560000
 lr=(0.0003 0.001 0.002)
 beta=(0.03 0.08 0.15)
 batch_size=(256 512 1024)
 
-# Stage 2
-lam=(0.9 0.95 0.98)
-hidden_dim=(256 512)
-ppo_epochs=(4 8)
-beta_end=(0 0.01)
-
-# Stage 1 sweep:
 n_lr=${#lr[@]}
 n_beta=${#beta[@]}
 n_bs=${#batch_size[@]}

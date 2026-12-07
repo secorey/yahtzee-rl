@@ -3,11 +3,10 @@
 """
 TODO:
 - Think about what it could mean to include the potential scores as part of the observation
-- Make the last greedy eval run on a larger batch
-    - Log the median
 """
 
 import argparse
+import fcntl
 import json
 import os
 import time
@@ -92,6 +91,9 @@ def save_model(state_dict, eval_score, avg_score, train_time, notes=""):
     torch.save(state_dict, os.path.join(MODELS_DIR, filename))
 
     index_path = os.path.join(MODELS_DIR, "hyperparameters.json")
+    # Lock so concurrent sweep runs don't clobber each other's read-modify-write of the index
+    lock_file = open(index_path + ".lock", "w")
+    fcntl.flock(lock_file, fcntl.LOCK_EX)
     index = {}
     if os.path.exists(index_path):
         with open(index_path) as f:
@@ -116,6 +118,8 @@ def save_model(state_dict, eval_score, avg_score, train_time, notes=""):
     }
     with open(index_path, "w") as f:
         json.dump(index, f, indent=2)
+    fcntl.flock(lock_file, fcntl.LOCK_UN)
+    lock_file.close()
     print(f"saved {filename}")
 
 
