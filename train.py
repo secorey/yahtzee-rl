@@ -25,7 +25,7 @@ torch.set_num_threads(1)
 gamma = 1.0 # 0-1. Lower number (e.g., 0.99) favors present rewards over future
 beta = 0.15 # starting entropy bonus weight (higher = more exploration)
 beta_end = 0.01 # entropy bonus weight at the end of training (linearly annealed from beta)
-lam = 0.95 # lambda for GAE
+lam = 0.90 # lambda for GAE
 clip_eps = 0.2 # PPO clip range for the policy ratio
 ppo_epochs = 4 # passes over each rollout
 n_minibatches = 8 # minibatches per pass
@@ -34,8 +34,9 @@ moves_dim = 45
 max_iters = 5000
 seed = 42 # seeds torch and the training/eval environments
 n_logs = max_iters // 20
-batch_size = 256
-lr = 2e-3
+batch_size = 1024
+lr = 1e-3 # starting learning rate
+lr_end = None # final learning rate (linearly decayed from lr). None = constant lr
 reward_scaling_factor = 50
 max_actions = 13 * (ROLLS_PER_TURN)
 MODELS_DIR = "models"
@@ -109,6 +110,7 @@ def save_model(state_dict, eval_score, avg_score, train_time, notes=""):
         "ppo_epochs": ppo_epochs,
         "n_minibatches": n_minibatches,
         "lr": lr,
+        "lr_end": lr if lr_end is None else lr_end,
         "hidden_dim": hidden_dim,
         "seed": seed,
         "greedy_score": round(float(eval_score), 2),
@@ -217,7 +219,9 @@ def parse_args():
     parser.add_argument("--save-model", action=argparse.BooleanOptionalAction, default=True,
                         help="save the final model to models/ (use --no-save-model to skip)")
     parser.add_argument("--batch-size", type=int, default=batch_size, help="games played per iteration")
-    parser.add_argument("--lr", type=float, default=lr, help="learning rate")
+    parser.add_argument("--lr", type=float, default=lr, help="starting learning rate")
+    parser.add_argument("--lr-end", type=float, default=lr_end,
+                        help="final learning rate, linearly decayed from --lr (default: no decay)")
     parser.add_argument("--hidden-dim", type=int, default=hidden_dim, help="hidden layer width")
     parser.add_argument("--gamma", type=float, default=gamma, help="discount factor (0-1)")
     parser.add_argument("--beta", type=float, default=beta, help="starting entropy bonus weight")
@@ -289,6 +293,11 @@ def main(save=True):
         frac = (i - 1) / max(1, max_iters - 1)
         beta_now = beta + frac * (beta_end - beta)
 
+        # Linearly decay the learning rate from lr -> lr_end over training (if enabled):
+        if lr_end is not None:
+            for group in optimizer.param_groups:
+                group["lr"] = lr + frac * (lr_end - lr)
+
         entropy, kl, clipfrac = ppo_update(model, optimizer, obs_t, actions_t, mask_t,
                                            old_log_probs, adv_t, returns_t, beta_now)
         sum_entropy += entropy
@@ -325,6 +334,7 @@ if __name__ == "__main__":
     max_iters = args.max_iters
     batch_size = args.batch_size
     lr = args.lr
+    lr_end = args.lr_end
     hidden_dim = args.hidden_dim
     gamma = args.gamma
     beta = args.beta
