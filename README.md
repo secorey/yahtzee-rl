@@ -29,3 +29,5 @@ Best scores:
 - model_245_a3704e64.pt: hd 512, lam 0.9, pe 4, be 0.01
 - model_246_13736aa1.pt: hd 512, lam 0.9, pe 4, be 0
 
+With annealing of learning rate, best score is 248
+

@@ -1,0 +1,5 @@
+logs/
+models/
+__pycache__/
+.orcd/
+AGENTS.md
