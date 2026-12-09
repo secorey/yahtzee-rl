@@ -61,7 +61,7 @@ class YahtzeeRL(nn.Module):
 
 
 @torch.no_grad()
-def evaluate_greedy(model, n_games=512):
+def evaluate_greedy(model, n_games=2048):
     # Separate seed from training so eval doesn't replay the training dice. Every eval plays the same games,
     # so changes in the greedy score across iterations come from the model rather than dice luck
     env = VecYahtzeeEnv(n=n_games, seed=seed + 1)
