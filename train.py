@@ -1,10 +1,5 @@
 """ Train a RL model to learn Yahtzee """
 
-"""
-TODO:
-- Think about what it could mean to include the potential scores as part of the observation
-"""
-
 import argparse
 import fcntl
 import json
@@ -17,8 +12,8 @@ import torch
 import torch.nn as nn
 from torch.distributions import Categorical
 
-from game_vectorized import VecYahtzeeEnv
-from game_vectorized import ROLLS_PER_TURN
+from game_vectorized_2 import VecYahtzeeEnv
+from game_vectorized_2 import ROLLS_PER_TURN, OBS_DIM, N_ACTIONS
 
 torch.set_num_threads(1)
 
@@ -29,14 +24,14 @@ lam = 0.90 # lambda for GAE
 clip_eps = 0.2 # PPO clip range for the policy ratio
 ppo_epochs = 4 # passes over each rollout
 n_minibatches = 8 # minibatches per pass
-obs_dim = 22
-moves_dim = 45
+obs_dim = OBS_DIM # 22 base features + 13 potential category scores
+moves_dim = N_ACTIONS # 462 keeps + 13 scoring categories = 475
 max_iters = 5000
 seed = 42 # seeds torch and the training/eval environments
 n_logs = max_iters // 20
 batch_size = 1024
 lr = 1e-3 # starting learning rate
-lr_end = None # final learning rate (linearly decayed from lr). None = constant lr
+lr_end = 1e-4 # final learning rate (linearly annealed from lr). None = constant lr
 reward_scaling_factor = 50
 max_actions = 13 * (ROLLS_PER_TURN)
 MODELS_DIR = "models"
@@ -45,10 +40,10 @@ hidden_dim = 256
 
 class YahtzeeRL(nn.Module):
 
-    def __init__(self, hidden=hidden_dim):
+    def __init__(self, hidden=hidden_dim, in_dim=obs_dim):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(obs_dim, hidden), # change input shape?
+            nn.Linear(in_dim, hidden),
             nn.ReLU(),
             nn.Linear(hidden, hidden),
             nn.ReLU()
@@ -112,6 +107,7 @@ def save_model(state_dict, eval_score, avg_score, train_time, notes=""):
         "lr": lr,
         "lr_end": lr if lr_end is None else lr_end,
         "hidden_dim": hidden_dim,
+        "obs_dim": obs_dim,
         "seed": seed,
         "greedy_score": round(float(eval_score), 2),
         "avg_score": round(float(avg_score), 2),
@@ -293,7 +289,7 @@ def main(save=True):
         frac = (i - 1) / max(1, max_iters - 1)
         beta_now = beta + frac * (beta_end - beta)
 
-        # Linearly decay the learning rate from lr -> lr_end over training (if enabled):
+        # Linearly decay the learning rate from lr -> lr_end over training:
         if lr_end is not None:
             for group in optimizer.param_groups:
                 group["lr"] = lr + frac * (lr_end - lr)

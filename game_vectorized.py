@@ -76,29 +76,8 @@ KEEP_CDF = build_keep_cdf()
 VALID_KEEP = (KEEPS[None, :, :] <= ALL_ROLLS[:, None, :]).all(-1) # (252, 462)
 # If VALID_KEEP[i, j] is True, then on roll ALL_ROLES[i] you can keep KEEPS[j]
 N_KEEPS = len(KEEPS) # 462
-N_POS = 32 # positional keep masks over the 5 sorted dice (bit i set = keep die i)
+N_ACTIONS = N_KEEPS + 13 # 475: one action per keep in KEEPS + 13 scoring categories
 
-
-def build_positional_tables():
-    """
-    Maps the 32 positional keep actions onto KEEPS:
-    - POS_TO_KEEP[r, m] (252, 32): index into KEEPS for applying bitmask m to the sorted dice of roll r
-    - POS_VALID[r, m] (252, 32): True if m is the lowest mask that produces that keep, so each
-      distinct keep is reachable by exactly one legal action
-    """
-    keep_lookup = {tuple(k): j for j, k in enumerate(KEEPS)}
-    pos_to_keep = np.zeros((len(ALL_ROLLS), N_POS), dtype=np.int64)
-    pos_valid = np.zeros((len(ALL_ROLLS), N_POS), dtype=bool)
-    for r, counts in enumerate(ALL_ROLLS):
-        dice = np.repeat(np.arange(6), counts) # sorted face indices, shape (5,)
-        for m in range(N_POS):
-            held = dice[[(m >> i) & 1 == 1 for i in range(N_DICE)]]
-            pos_to_keep[r, m] = keep_lookup[tuple(np.bincount(held, minlength=6))]
-        _, first = np.unique(pos_to_keep[r], return_index=True)
-        pos_valid[r, first] = True
-    return pos_to_keep, pos_valid
-
-POS_TO_KEEP, POS_VALID = build_positional_tables()
 
 IS_YAHTZEE = SCORE_TABLE[:, 11] == 50 # (252,) True if the roll is five of a kind
 YAHTZEE_FACE = ALL_ROLLS.argmax(axis=1) # (252,) face index (0-5) of the most common die
@@ -107,6 +86,9 @@ LOWER = ~UPPER # (13,) Lower section categories
 # Fixed-score lower categories that a Joker fills at full value (3/4 of a kind and Chance
 # already score the dice total for any Yahtzee)
 JOKER_FIXED_SCORES = {8: 25, 9: 30, 10: 40}
+MAX_CATEGORY_SCORE = 50 # largest single-category score (Yahtzee), used to normalize potential scores
+BASE_OBS_DIM = 22 # dice (6) + rolls remaining + upper total + filled categories (13) + yahtzee scored
+OBS_DIM = BASE_OBS_DIM + 13 # base observation + potential score for each category
 
 class GameCompleteError(Exception):
     """Raised when an action requires an unfilled category but the board is full."""
@@ -211,6 +193,17 @@ class VecGameState:
         cat_score[yahtzee_bonus] += YAHTZEE_BONUS_SCORE
         return cat_score, yahtzee_bonus
 
+    def potential_scores(self):
+        """
+        (n, 13) points each category would earn if the current dice were scored
+        """
+        rows = np.ones(self.n, dtype=bool)
+        scores = SCORE_TABLE[self.roll_index].astype(np.float32) # (n, 13)
+        joker = self._joker(rows)
+        for c, value in JOKER_FIXED_SCORES.items():
+            scores[joker, c] = value
+        return np.where(self.legal_categories(rows), scores, 0.0)
+
     def score(self, cat, rows=None):
         """
         cat is an (n,) array of category indices (0-12)
@@ -254,12 +247,18 @@ class VecGameState:
 
 
 class VecYahtzeeEnv:
-    def __init__(self, n, seed=None):
-        """ seed makes the dice rolls reproducible; None gives a different sequence each run """
+    def __init__(self, n, seed=None, potential_scores=True):
+        """
+        - seed makes the dice rolls reproducible; None gives a different sequence each run
+        - potential_scores appends the per-category potential scores to the observation
+          (OBS_DIM features instead of BASE_OBS_DIM)
+        """
+        self.potential_scores = potential_scores
+        self.obs_dim = OBS_DIM if potential_scores else BASE_OBS_DIM
         self.rng = np.random.default_rng(seed)
         self.game = VecGameState(n, self.rng)
         self.n = n
-        self.n_actions = N_POS + 13 # 32 positional keeps + 13 scoring categories
+        self.n_actions = N_ACTIONS # 462 keeps (indices into KEEPS) + 13 scoring categories
 
     def reset(self):
         self.game = VecGameState(self.n, self.rng) # reuse the rng so later games continue the same stream
@@ -271,20 +270,22 @@ class VecYahtzeeEnv:
         upper_section_total = np.minimum(self.game.upper_total, UPPER_BONUS_THRESHOLD) / UPPER_BONUS_THRESHOLD # (n,)
         filled_categories = (~np.isnan(self.game.board)).astype(np.float32) # (n, 13)
         yahtzee = (self.game.board[:, 11] == 50).astype(np.float32) # Has a yahtzee been scored 50? shape (n,)
-        return np.column_stack([dice, rolls_remaining, upper_section_total, filled_categories, yahtzee]).astype(np.float32) # (n, 22)
+        features = [dice, rolls_remaining, upper_section_total, filled_categories, yahtzee] # (n, 22) total
+        if self.potential_scores:
+            features.append(self.game.potential_scores() / MAX_CATEGORY_SCORE) # (n, 13)
+        return np.column_stack(features).astype(np.float32) # (n, obs_dim)
 
     def valid_actions(self):
         """
         Returns an (n, n_actions) mask of legal actions, 1.0 = legal.
-        - Actions 0..N_POS-1 are keeps: bitmasks over the sorted dice (bit i set = keep die i).
-          Legal when the game has rolls remaining and the mask is the first one producing its
-          keep (duplicates like "keep the first 3" vs "keep the second 3" are masked out)
-        - Actions N_POS.. are scoring categories, legal when the category is unfilled and
+        - Actions 0..N_KEEPS-1 are keeps: indices into KEEPS (dice value counts to hold).
+          Legal when the game has rolls remaining and the keep is a subset of the current roll
+        - Actions N_KEEPS.. are scoring categories, legal when the category is unfilled and
           allowed by the Joker rules
         """
         actions = np.zeros((self.n, self.n_actions), dtype=np.float32)
-        actions[:, :N_POS] = POS_VALID[self.game.roll_index] & (self.game.rolls_remaining > 0)
-        actions[:, N_POS:] = self.game.legal_categories() # (n, 13)
+        actions[:, :N_KEEPS] = VALID_KEEP[self.game.roll_index] & (self.game.rolls_remaining > 0)
+        actions[:, N_KEEPS:] = self.game.legal_categories() # (n, 13)
         return actions
 
     def active(self):
@@ -295,22 +296,20 @@ class VecYahtzeeEnv:
         """ action is an (n,) int array """
         g = self.game
         act = self.active()
-        is_keep = act & (action < N_POS)
-        is_score = act & (action >= N_POS)
+        is_keep = act & (action < N_KEEPS)
+        is_score = act & (action >= N_KEEPS)
         reward = np.zeros(self.n, dtype=np.float32)
         if is_keep.any():
-            # Clamp non-keep actions so the lookup stays in range; those rows are excluded by is_keep
-            pos = np.where(is_keep, action, 0)
-            g.roll(POS_TO_KEEP[g.roll_index, pos], is_keep)
+            g.roll(action, is_keep)
         if is_score.any():
-            reward += g.score(action - N_POS, is_score)
+            reward += g.score(action - N_KEEPS, is_score)
         return reward
 
     def step(self, action):
         """
-        action: (n,) ints in [0, n_actions); 0..31 are positional keeps, 32..44 are categories.
+        action: (n,) ints in [0, n_actions); 0..461 are keeps (indices into KEEPS), 462..474 are categories.
         Entries for inactive games are ignored.
-        Returns obs (n, 22), reward (n,), active (n,) mask for the next step, done (bool)
+        Returns obs (n, obs_dim), reward (n,), active (n,) mask for the next step, done (bool)
         """
         reward = self._execute_action(action)
         return self._get_obs(), reward, self.active(), self.game.game_over.all()
