@@ -12,8 +12,8 @@ import torch
 import torch.nn as nn
 from torch.distributions import Categorical
 
-from game_vectorized_2 import VecYahtzeeEnv
-from game_vectorized_2 import ROLLS_PER_TURN, OBS_DIM, N_ACTIONS
+from game_vectorized import VecYahtzeeEnv
+from game_vectorized import ROLLS_PER_TURN, OBS_DIM, N_ACTIONS
 
 torch.set_num_threads(1)
 
