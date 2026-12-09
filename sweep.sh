@@ -54,7 +54,7 @@ for (( c = start; c < end; c++ )); do
     name="hd${run_hd}_lam${run_lam}_pe${run_pe}_be${run_be}"
     echo "combo ${c}: ${name} (${max_iters} iters)"
 
-    python train.py \
+    python -u train.py \
         --max-iters "$max_iters" \
         --lr "$lr" \
         --beta "$beta" \
