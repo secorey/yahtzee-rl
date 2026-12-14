@@ -65,7 +65,6 @@ def build_keep_cdf():
     diff = np.clip(diff, 0, None)
     n_rerolled = diff.sum(-1) # (462, 252)
     fact = np.array([factorial(i) for i in range(N_DICE + 1)])
-    # Multinomial probability of rolling exactly `diff` with n_rerolled dice
     probs = fact[n_rerolled] / fact[diff].prod(-1) / 6.0 ** n_rerolled
     probs *= reachable
     cdf = np.cumsum(probs, axis=-1)
@@ -83,8 +82,6 @@ IS_YAHTZEE = SCORE_TABLE[:, 11] == 50 # (252,) True if the roll is five of a kin
 YAHTZEE_FACE = ALL_ROLLS.argmax(axis=1) # (252,) face index (0-5) of the most common die
 UPPER = np.arange(13) < 6 # (13,) Upper section categories
 LOWER = ~UPPER # (13,) Lower section categories
-# Fixed-score lower categories that a Joker fills at full value (3/4 of a kind and Chance
-# already score the dice total for any Yahtzee)
 JOKER_FIXED_SCORES = {8: 25, 9: 30, 10: 40}
 MAX_CATEGORY_SCORE = 50 # largest single-category score (Yahtzee), used to normalize potential scores
 BASE_OBS_DIM = 22 # dice (6) + rolls remaining + upper total + filled categories (13) + yahtzee scored
@@ -172,15 +169,15 @@ class VecGameState:
         upper_open = open_[k, face] # (k,)
         lower_open = (open_ & LOWER).any(1) # (k,)
         joker_mask = np.where(
-            upper_open[:, None], np.arange(13) == face[:, None], # 1. matching Upper box
-            np.where(lower_open[:, None], open_ & LOWER,           # 2. any open Lower box
-                     open_ & UPPER))                               # 3. zero in an open Upper box
+            upper_open[:, None], np.arange(13) == face[:, None],
+            np.where(lower_open[:, None], open_ & LOWER,
+                     open_ & UPPER))
         return np.where(joker[:, None], joker_mask, open_)
 
     def _compute_score(self, cat, rows):
         """
         Returns (score, yahtzee_bonus) given the current rolls and a categories
-        cat is a (k,) array of categories for the k games selected by `rows`
+        cat is a (k,) array of categories for the k games selected by rows
         """
         roll = self.roll_index[rows]
         cat_score = SCORE_TABLE[roll, cat]

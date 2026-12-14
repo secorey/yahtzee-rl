@@ -26,12 +26,12 @@ ppo_epochs = 4 # passes over each rollout
 n_minibatches = 8 # minibatches per pass
 obs_dim = OBS_DIM # 22 base features + 13 potential category scores
 moves_dim = N_ACTIONS # 462 keeps + 13 scoring categories = 475
-max_iters = 5000
+max_iters = 2500
 seed = 42 # seeds torch and the training/eval environments
 n_logs = max_iters // 20
 batch_size = 1024
 lr = 1e-3 # starting learning rate
-lr_end = 1e-4 # final learning rate (linearly annealed from lr). None = constant lr
+lr_end = None # final learning rate (linearly annealed from lr). None = constant lr
 reward_scaling_factor = 50
 max_actions = 13 * (ROLLS_PER_TURN)
 MODELS_DIR = "models"
@@ -62,8 +62,6 @@ class YahtzeeRL(nn.Module):
 
 @torch.no_grad()
 def evaluate_greedy(model, n_games=2048):
-    # Separate seed from training so eval doesn't replay the training dice. Every eval plays the same games,
-    # so changes in the greedy score across iterations come from the model rather than dice luck
     env = VecYahtzeeEnv(n=n_games, seed=seed + 1)
     obs = env.reset() # (n_games, obs_dim)
     active = np.ones(n_games, dtype=np.bool_)
@@ -72,7 +70,7 @@ def evaluate_greedy(model, n_games=2048):
     while not over:
         logits, _ = model(obs)
         mask_np = ~env.valid_actions().astype(np.bool_) # (n_games, moves_dim)
-        mask_np[~active, 0] = False # dummy action for inactive games (ignored by env.step)
+        mask_np[~active, 0] = False # dummy action for inactive games
         logits.masked_fill_(torch.from_numpy(mask_np).to(device), float("-inf"))
         actions = logits.argmax(dim=-1).cpu().numpy()
         obs, r, active, over = env.step(actions)
@@ -87,7 +85,7 @@ def save_model(state_dict, eval_score, avg_score, train_time, notes=""):
     torch.save(state_dict, os.path.join(MODELS_DIR, filename))
 
     index_path = os.path.join(MODELS_DIR, "hyperparameters.json")
-    # Lock so concurrent sweep runs don't clobber each other's read-modify-write of the index
+    # Lock file for running hyperparameter sweeps:
     lock_file = open(index_path + ".lock", "w")
     fcntl.flock(lock_file, fcntl.LOCK_EX)
     index = {}
@@ -148,7 +146,7 @@ def play_game_batch(env, model):
             logits, _ = model(obs)
             mask_np = ~env.valid_actions().astype(np.bool_) # (n, moves_dim)
             # Inactive games (waiting / finished) may have no legal actions; leave a dummy
-            # action open so the row isn't all -inf (-> NaN). env.step ignores these actions.
+            # action open so the row isn't all -inf (-> NaN)
             mask_np[~active, 0] = False
             mask = torch.from_numpy(mask_np).to(device)
             logits.masked_fill_(mask, float("-inf")) # Fill invalid actions with -inf logit
@@ -311,9 +309,9 @@ def main(save=True):
             sum_clipfrac = 0
 
     # Calculate final greedy score on larger run:
-    final_greedy = evaluate_greedy(model, n_games=10000)
+    final_greedy = evaluate_greedy(model, n_games=100000)
 
-    last_avg = (rewards_t.sum() / batch_size).item() # avg (sampled, non-greedy) score of the final rollout
+    last_avg = (rewards_t.sum() / batch_size).item()
     train_time = time.perf_counter() - start_time
 
     if save:
@@ -326,7 +324,6 @@ def main(save=True):
 
 if __name__ == "__main__":
     args = parse_args()
-    # Override the module-level hyperparameters (read as globals throughout this file)
     max_iters = args.max_iters
     batch_size = args.batch_size
     lr = args.lr
