@@ -1,0 +1,21 @@
+iter 250, avg score 172.9, greedy 232.3, entropy 2.110, kl 0.0067, clipfrac 0.079
+iter 500, avg score 178.4, greedy 233.0, entropy 2.013, kl 0.0046, clipfrac 0.051
+iter 750, avg score 181.0, greedy 236.8, entropy 1.963, kl 0.0039, clipfrac 0.041
+iter 1000, avg score 184.6, greedy 236.7, entropy 1.913, kl 0.0034, clipfrac 0.035
+iter 1250, avg score 189.8, greedy 238.2, entropy 1.850, kl 0.0031, clipfrac 0.031
+iter 1500, avg score 196.9, greedy 238.8, entropy 1.787, kl 0.0028, clipfrac 0.027
+iter 1750, avg score 196.4, greedy 243.4, entropy 1.724, kl 0.0027, clipfrac 0.025
+iter 2000, avg score 201.4, greedy 247.9, entropy 1.648, kl 0.0024, clipfrac 0.023
+iter 2250, avg score 207.8, greedy 247.4, entropy 1.553, kl 0.0023, clipfrac 0.023
+iter 2500, avg score 217.9, greedy 248.4, entropy 1.473, kl 0.0022, clipfrac 0.020
+iter 2750, avg score 218.2, greedy 247.2, entropy 1.400, kl 0.0019, clipfrac 0.018
+iter 3000, avg score 224.4, greedy 248.5, entropy 1.305, kl 0.0018, clipfrac 0.017
+iter 3250, avg score 223.0, greedy 249.8, entropy 1.205, kl 0.0017, clipfrac 0.016
+iter 3500, avg score 229.4, greedy 249.6, entropy 1.100, kl 0.0015, clipfrac 0.014
+iter 3750, avg score 234.6, greedy 250.2, entropy 0.965, kl 0.0014, clipfrac 0.013
+iter 4000, avg score 240.0, greedy 250.4, entropy 0.843, kl 0.0012, clipfrac 0.011
+iter 4250, avg score 243.1, greedy 250.8, entropy 0.686, kl 0.0010, clipfrac 0.010
+iter 4500, avg score 247.3, greedy 250.8, entropy 0.553, kl 0.0009, clipfrac 0.008
+iter 4750, avg score 247.9, greedy 252.3, entropy 0.409, kl 0.0007, clipfrac 0.006
+iter 5000, avg score 250.5, greedy 253.7, entropy 0.297, kl 0.0005, clipfrac 0.005
+final greedy 252.5
