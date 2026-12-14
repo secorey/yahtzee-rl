@@ -3,7 +3,6 @@
 #SBATCH -N 1
 #SBATCH -n 3
 #SBATCH --mem-per-cpu=2G
-#SBATCH -p mit_normal_gpu
 #SBATCH -G l40s:1
 #SBATCH --array=0-2
 #SBATCH -o logs/sweep_%A_%a.out
